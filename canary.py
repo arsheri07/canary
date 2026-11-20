@@ -11,14 +11,20 @@ Control 3. Tripwire and OSSEC are the enterprise versions of this idea.
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sys
 import time
 from datetime import datetime
 
-from scanner import scan_directory
+from scanner import scan_directory, load_ignore_patterns
 from detect import compare, analyze_ransomware, risk_label, summarize
+
+EXIT_CRITICAL = 2
+EXIT_TAMPERED = 3
 
 USE_COLOR = sys.stdout.isatty()
 
@@ -38,32 +44,97 @@ def snapshot_path(target):
     file itself shows up as a change on every scan, and worse, ransomware that
     encrypts the folder would take the baseline with it.
     """
-    home = os.path.expanduser("~")
-    store = os.path.join(home, ".canary")
-    os.makedirs(store, exist_ok=True)
     safe = os.path.abspath(target).replace(os.sep, "_").replace(":", "")
-    return os.path.join(store, f"{safe}.json")
+    return os.path.join(store_dir(), f"{safe}.json")
 
 
-def save_snapshot(target, files, stats):
+def store_dir():
+    """~/.canary, or $CANARY_HOME (used by the tests)."""
+    store = os.environ.get("CANARY_HOME") or os.path.join(
+        os.path.expanduser("~"), ".canary")
+    os.makedirs(store, mode=0o700, exist_ok=True)
+    return store
+
+
+# ---------------------------------------------------------------------------
+# Baseline signing
+#
+# The baseline is the trust anchor: every verdict is "compared to this". If
+# malware can rewrite it, it can encrypt a file, re-hash it into the baseline,
+# and Canary would report "no changes". So every snapshot carries an
+# HMAC-SHA256 over its contents, keyed by a random secret that lives in its own
+# file (mode 0600). Edit the snapshot without the key and the HMAC no longer
+# matches - Canary refuses to trust it and says so.
+#
+# Honest limit: an attacker who can read the key file can forge a signature.
+# Keeping the key on a separate device or in the OS keychain would close that.
+# ---------------------------------------------------------------------------
+def signing_key():
+    path = os.path.join(store_dir(), "baseline.key")
+    if not os.path.exists(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    with open(path) as f:
+        return bytes.fromhex(f.read().strip())
+
+
+def sign(payload):
+    # sort_keys makes the bytes deterministic, so the same snapshot always
+    # produces the same signature regardless of dict ordering
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(signing_key(), blob, hashlib.sha256).hexdigest()
+
+
+def save_snapshot(target, files, stats, ignore_patterns=None):
     path = snapshot_path(target)
-    with open(path, "w") as f:
-        json.dump({
-            "target": os.path.abspath(target),
-            "taken_at": datetime.now().isoformat(timespec="seconds"),
-            "file_count": len(files),
-            "stats": stats,
-            "files": files,
-        }, f, indent=1)
+    payload = {
+        "target": os.path.abspath(target),
+        "taken_at": datetime.now().isoformat(timespec="seconds"),
+        "file_count": len(files),
+        "stats": stats,
+        # Frozen at baseline time and covered by the signature, so editing
+        # .canaryignore later can't hide anything until you re-baseline.
+        "ignore_patterns": list(ignore_patterns or []),
+        "files": files,
+    }
+    payload["signature"] = sign(payload)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=1)
+    os.replace(tmp, path)  # atomic: a crash mid-write never leaves half a baseline
     return path
 
 
 def load_snapshot(target):
+    """
+    Returns (snapshot, status). status is one of:
+        "ok"        signature verified
+        "unsigned"  older baseline from before signing existed
+        "tampered"  signature present but does not match the contents
+        None        no baseline yet (snapshot is None too)
+    """
     path = snapshot_path(target)
     if not os.path.exists(path):
-        return None
+        return None, None
     with open(path) as f:
-        return json.load(f)
+        snap = json.load(f)
+    sig = snap.pop("signature", None)
+    if sig is None:
+        return snap, "unsigned"
+    if not hmac.compare_digest(sig, sign(snap)):
+        return snap, "tampered"
+    return snap, "ok"
+
+
+def tamper_warning(target):
+    print(c("\n  !!! BASELINE TAMPERED", "1;31"), file=sys.stderr)
+    print(c(f"  The saved fingerprint for {os.path.abspath(target)} was edited", "1;31"),
+          file=sys.stderr)
+    print(c("  outside Canary. Its contents cannot be trusted, so no comparison", "1;31"),
+          file=sys.stderr)
+    print(c("  was made. Investigate before running 'baseline' again.\n", "1;31"),
+          file=sys.stderr)
 
 
 def cmd_baseline(args):
@@ -73,29 +144,43 @@ def cmd_baseline(args):
 
     print(f"Scanning {os.path.abspath(args.target)} ...")
     t0 = time.time()
-    files, stats = scan_directory(args.target, max_file_mb=args.max_size)
+    patterns = load_ignore_patterns(args.target)
+    files, stats = scan_directory(args.target, max_file_mb=args.max_size,
+                                  ignore_patterns=patterns)
     elapsed = time.time() - t0
 
-    path = save_snapshot(args.target, files, stats)
+    path = save_snapshot(args.target, files, stats, patterns)
 
     print(f"\n  {stats['scanned']} files fingerprinted in {elapsed:.1f}s")
+    if stats.get("ignored"):
+        print(f"  {stats['ignored']} ignored by .canaryignore")
     if stats["skipped_large"]:
         print(f"  {stats['skipped_large']} skipped (over {args.max_size} MB)")
     if stats["unreadable"]:
         print(f"  {stats['unreadable']} unreadable (permissions)")
-    print(f"\n  Baseline saved to {path}")
+    print(f"\n  Baseline saved and signed: {path}")
     print(f"  Run 'python3 canary.py check {args.target}' to detect changes.\n")
     return 0
 
 
 def cmd_check(args):
-    snap = load_snapshot(args.target)
+    snap, status = load_snapshot(args.target)
     if not snap:
         print(f"error: no baseline for {os.path.abspath(args.target)}", file=sys.stderr)
         print(f"       run: python3 canary.py baseline {args.target}", file=sys.stderr)
         return 1
+    if status == "tampered":
+        if args.json:
+            print(json.dumps({"risk_label": "TAMPERED", "risk_score": 100,
+                              "reasons": ["baseline signature does not match"]},
+                             indent=2))
+        else:
+            tamper_warning(args.target)
+        return EXIT_TAMPERED
 
-    files, stats = scan_directory(args.target, max_file_mb=args.max_size)
+    patterns = snap.get("ignore_patterns", [])
+    files, stats = scan_directory(args.target, max_file_mb=args.max_size,
+                                  ignore_patterns=patterns)
     changes = compare(snap["files"], files)
     score, reasons = analyze_ransomware(changes)
     label = risk_label(score)
@@ -104,6 +189,7 @@ def cmd_check(args):
     if args.json:
         print(json.dumps({
             "baseline_taken": snap["taken_at"],
+            "baseline_signed": status == "ok",
             "risk_score": score,
             "risk_label": label,
             "reasons": reasons,
@@ -111,7 +197,9 @@ def cmd_check(args):
             "changes": [{"kind": ch.kind, "path": ch.path, "detail": ch.detail}
                         for ch in changes],
         }, indent=2))
-        return 2 if score >= 70 else 0
+        if args.update:
+            save_snapshot(args.target, files, stats, load_ignore_patterns(args.target))
+        return EXIT_CRITICAL if score >= 70 else 0
 
     print()
     print(c("=" * 64, "1"))
@@ -120,6 +208,10 @@ def cmd_check(args):
     print(f"  Watching : {snap['target']}")
     print(f"  Baseline : {snap['taken_at']}  ({snap['file_count']} files)")
     print(f"  Now      : {stats['scanned']} files")
+    if status == "unsigned":
+        print(c("  Note     : baseline predates signing; re-run 'baseline' to sign it", "33"))
+    else:
+        print(c("  Signature: verified", "90"))
     print()
 
     if not changes:
@@ -169,23 +261,27 @@ def cmd_check(args):
     print()
 
     if args.update:
-        save_snapshot(args.target, files, stats)
+        save_snapshot(args.target, files, stats, load_ignore_patterns(args.target))
         print("  Baseline updated to current state.\n")
 
-    return 2 if score >= 70 else 0
+    return EXIT_CRITICAL if score >= 70 else 0
 
 
 def cmd_watch(args):
     """Re-check on a loop. This is how you would actually run it in the background."""
-    if not load_snapshot(args.target):
+    if load_snapshot(args.target)[0] is None:
         print("No baseline yet - taking one now.\n")
         cmd_baseline(args)
 
     print(f"Watching {os.path.abspath(args.target)} every {args.interval}s. Ctrl+C to stop.\n")
     try:
         while True:
-            files, stats = scan_directory(args.target, max_file_mb=args.max_size)
-            snap = load_snapshot(args.target)
+            snap, status = load_snapshot(args.target)
+            if status == "tampered":
+                tamper_warning(args.target)
+                return EXIT_TAMPERED
+            files, stats = scan_directory(args.target, max_file_mb=args.max_size,
+                                          ignore_patterns=snap.get("ignore_patterns", []))
             changes = compare(snap["files"], files)
             score, reasons = analyze_ransomware(changes)
             stamp = datetime.now().strftime("%H:%M:%S")

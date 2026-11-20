@@ -189,7 +189,92 @@ score2, _ = analyze_ransomware(compare(b2, a2))
 check("appending a line to one real file stays NORMAL",
       risk_label(score2) == "NORMAL", f"score={score2}")
 
-for d in (tmp, scan_dir, real, real2):
+print("\nBASELINE SIGNING")
+# Point Canary's store at a throwaway dir so tests never touch ~/.canary
+store = tempfile.mkdtemp()
+os.environ["CANARY_HOME"] = store
+import io
+import json
+import contextlib
+import canary
+from scanner import load_ignore_patterns, is_ignored
+
+watched = tempfile.mkdtemp()
+for i in range(5):
+    open(os.path.join(watched, f"f{i}.txt"), "w").write(f"file {i} " * 50)
+files, st = scan_directory(watched)
+canary.save_snapshot(watched, files, st)
+
+snap, status = canary.load_snapshot(watched)
+check("fresh baseline verifies", status == "ok", status)
+
+key_mode = os.stat(os.path.join(store, "baseline.key")).st_mode & 0o777
+check("signing key is private (0600)", key_mode == 0o600, oct(key_mode))
+
+# The attack: encrypt a file, then rewrite its hash in the baseline so the
+# monitor sees nothing. The signature should catch the edit.
+path = canary.snapshot_path(watched)
+raw = json.load(open(path))
+raw["files"]["f0.txt"]["hash"] = "0" * 64
+json.dump(raw, open(path, "w"))
+_, status = canary.load_snapshot(watched)
+check("editing a hash in the baseline is detected", status == "tampered", status)
+
+
+class Args:
+    def __init__(self, target, **kw):
+        self.target, self.max_size, self.all = target, 200, False
+        self.json, self.update = kw.get("json", False), kw.get("update", False)
+
+
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    rc = canary.cmd_check(Args(watched))
+check("check refuses a tampered baseline (exit 3)", rc == canary.EXIT_TAMPERED, rc)
+
+raw.pop("signature")
+json.dump(raw, open(path, "w"))
+_, status = canary.load_snapshot(watched)
+check("pre-signing baselines load as 'unsigned', not tampered", status == "unsigned", status)
+
+# --json --update used to return before re-baselining
+canary.save_snapshot(watched, *scan_directory(watched))
+open(os.path.join(watched, "new.txt"), "w").write("added later")
+with contextlib.redirect_stdout(io.StringIO()):
+    canary.cmd_check(Args(watched, json=True, update=True))
+snap, status = canary.load_snapshot(watched)
+check("check --json --update re-baselines", "new.txt" in snap["files"] and status == "ok")
+
+
+print("\nIGNORE PATTERNS")
+open(os.path.join(watched, ".canaryignore"), "w").write("# build output\n*.log\ncache/*\n")
+os.makedirs(os.path.join(watched, "cache"))
+open(os.path.join(watched, "cache", "x.bin"), "w").write("cache")
+open(os.path.join(watched, "app.log"), "w").write("log line")
+pats = load_ignore_patterns(watched)
+check("comments and blank lines are skipped", pats == ["*.log", "cache/*"], pats)
+f2, st2 = scan_directory(watched, ignore_patterns=pats)
+check("matching files are ignored",
+      "app.log" not in f2 and os.path.join("cache", "x.bin") not in f2, list(f2))
+check("ignored files are counted", st2["ignored"] == 2, st2)
+check(".canaryignore itself can never be ignored",
+      not is_ignored(".canaryignore", ["*", ".*"]))
+
+# Malware appends '*.txt' to .canaryignore, then encrypts every .txt file.
+# Check uses the patterns frozen in the signed baseline, so it still sees them.
+canary.save_snapshot(watched, f2, st2, pats)
+open(os.path.join(watched, ".canaryignore"), "a").write("*.txt\n")
+for i in range(5):
+    with open(os.path.join(watched, f"f{i}.txt"), "wb") as f:
+        f.write(secrets.token_bytes(1400))
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    canary.cmd_check(Args(watched, json=True))
+report = json.loads(buf.getvalue())
+seen = {ch["path"] for ch in report["changes"]}
+check("editing .canaryignore after baseline cannot hide changes",
+      {"f0.txt", ".canaryignore"} <= seen, seen)
+
+for d in (tmp, scan_dir, real, real2, store, watched):
     shutil.rmtree(d, ignore_errors=True)
 
 print("\n" + "=" * 46)

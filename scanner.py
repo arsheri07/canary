@@ -22,12 +22,40 @@ That works fine until someone points this at a 4 GB disk image. Reading in
 64 KB chunks keeps memory flat no matter how big the file is.
 """
 
+import fnmatch
 import hashlib
 import math
 import os
 from collections import Counter
 
 CHUNK_SIZE = 65536  # 64 KB
+IGNORE_FILE = ".canaryignore"
+
+
+def load_ignore_patterns(root):
+    """
+    Read glob patterns from <root>/.canaryignore, one per line, '#' comments.
+
+    Patterns match against the relative path (logs/*.log) or the bare file
+    name (*.tmp). The ignore file itself can never be ignored - if it were,
+    an attacker could add '*' to it and blind the monitor without a trace.
+    """
+    path = os.path.join(root, IGNORE_FILE)
+    try:
+        with open(path) as f:
+            lines = [ln.strip() for ln in f]
+    except OSError:
+        return []
+    return [ln for ln in lines if ln and not ln.startswith("#")]
+
+
+def is_ignored(rel_path, patterns):
+    if rel_path == IGNORE_FILE:
+        return False
+    rel = rel_path.replace(os.sep, "/")
+    name = os.path.basename(rel)
+    return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p)
+               for p in patterns)
 
 
 def hash_file(path):
@@ -98,7 +126,8 @@ def sample_entropy(path, sample_bytes=8192):
         return 0.0
 
 
-def scan_directory(root, ignore_dirs=None, ignore_exts=None, max_file_mb=200):
+def scan_directory(root, ignore_dirs=None, ignore_exts=None, max_file_mb=200,
+                   ignore_patterns=None):
     """
     Fingerprint every file under `root`.
 
@@ -111,10 +140,11 @@ def scan_directory(root, ignore_dirs=None, ignore_exts=None, max_file_mb=200):
     ignore_dirs = set(ignore_dirs or [".git", "__pycache__", "node_modules",
                                       ".venv", "venv", ".idea"])
     ignore_exts = set(ignore_exts or [])
+    ignore_patterns = list(ignore_patterns or [])
     max_bytes = max_file_mb * 1024 * 1024
 
     files = {}
-    stats = {"scanned": 0, "skipped_large": 0, "unreadable": 0}
+    stats = {"scanned": 0, "skipped_large": 0, "unreadable": 0, "ignored": 0}
 
     for dirpath, dirnames, filenames in os.walk(root):
         # Modifying dirnames in place tells os.walk not to descend into them.
@@ -129,6 +159,9 @@ def scan_directory(root, ignore_dirs=None, ignore_exts=None, max_file_mb=200):
 
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root)
+            if ignore_patterns and is_ignored(rel, ignore_patterns):
+                stats["ignored"] += 1
+                continue
 
             try:
                 st = os.stat(full)

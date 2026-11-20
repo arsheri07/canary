@@ -46,7 +46,7 @@ Tuesday."
 python3 canary.py baseline ~/Documents    # fingerprint everything
 python3 canary.py check    ~/Documents    # what changed?
 python3 canary.py watch    ~/Documents    # re-check every 60s
-python3 test_canary.py                    # 36 tests
+python3 test_canary.py                    # 47 tests
 ```
 
 Standard library only. No dependencies, no install.
@@ -54,7 +54,17 @@ Standard library only. No dependencies, no install.
 Useful flags: `--all` (list every change), `--json`, `--update` (accept the
 changes and re-baseline), `--interval` (seconds, for `watch`).
 
-Exit code is 2 on CRITICAL, so it can drive a cron job or a script.
+Exit code is 2 on CRITICAL and 3 if the baseline was tampered with, so it can
+drive a cron job or a script.
+
+To skip files that churn on purpose (logs, caches, build output), put glob
+patterns in a `.canaryignore` at the top of the watched folder:
+
+```
+# .canaryignore
+*.log
+cache/*
+```
 
 ## How it works
 
@@ -75,6 +85,35 @@ modified = in both, but the hash moved
 
 **3. Interpret.** This is the actual work. Forty files changing could be a
 build, or it could be an attack.
+
+## Protecting the baseline
+
+Every verdict is "compared to the baseline", so the baseline is the thing an
+attacker most wants to edit: encrypt a file, write its new hash into the
+snapshot, and the monitor reports nothing.
+
+Each snapshot is signed with **HMAC-SHA256**, keyed by a random 256-bit secret
+in `~/.canary/baseline.key` (created with mode `0600`). On every `check` and
+every `watch` tick the signature is recomputed and compared in constant time
+(`hmac.compare_digest`). If anything in the snapshot changed without the key,
+Canary refuses to compare against it and exits 3:
+
+```
+  !!! BASELINE TAMPERED
+  The saved fingerprint for /Users/you/Documents was edited
+  outside Canary. Its contents cannot be trusted, so no comparison
+  was made. Investigate before running 'baseline' again.
+```
+
+The same idea covers `.canaryignore`. An ignore file is an obvious target,
+because adding `*.docx` to it would blind the monitor to exactly the files
+being encrypted. So the patterns are read once, at baseline time, and stored
+inside the signed snapshot. Editing `.canaryignore` afterwards changes nothing
+until you deliberately re-baseline, and the ignore file itself can never be
+ignored, so the edit shows up as a change.
+
+Snapshots are also written atomically (write to a temp file, then
+`os.replace`), so a crash mid-save can't leave half a baseline behind.
 
 ## The entropy idea
 
@@ -141,7 +180,7 @@ and only a test comparing the two cases against each other exposed it.
 
 ## Testing
 
-36 tests: `python3 test_canary.py`
+47 tests: `python3 test_canary.py`
 
 The **negative** tests are the ones that matter. A file integrity monitor that
 cries wolf gets uninstalled on day two:
@@ -152,6 +191,10 @@ cries wolf gets uninstalled on day two:
 - appending a line to a real file on disk stays NORMAL
 - identical snapshots produce zero changes
 
+The tamper tests attack Canary itself: rewrite a hash inside a signed baseline
+(caught, exit 3), and append `*.txt` to `.canaryignore` before encrypting every
+`.txt` file (still caught, because the frozen patterns are used).
+
 And the positive ones run against real files on disk, not just mock data — 25
 documents created, 20 overwritten with random bytes, verified detected.
 
@@ -160,9 +203,10 @@ documents created, 20 overwritten with random bytes, verified detected.
 - **Point-in-time, not real-time.** `watch` polls on an interval. A proper
   implementation would use filesystem events (`inotify` on Linux, FSEvents on
   macOS) to react instantly.
-- **The baseline is a trust anchor.** It lives in `~/.canary/`, outside the
-  watched folder, but it isn't signed. Malware with write access could tamper
-  with it. Signing the snapshot is the obvious hardening step.
+- **The signing key lives on the same machine.** HMAC stops anything that can
+  write the snapshot but not read the key. Malware running as your user can
+  read both. Moving the key to the OS keychain or a hardware token is the next
+  step.
 - **Extension list needs maintenance.** New ransomware families invent new
   extensions constantly, which is exactly why that signal is one of six rather
   than the whole detector.
