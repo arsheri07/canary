@@ -46,13 +46,15 @@ Tuesday."
 python3 canary.py baseline ~/Documents    # fingerprint everything
 python3 canary.py check    ~/Documents    # what changed?
 python3 canary.py watch    ~/Documents    # re-check every 60s
-python3 test_canary.py                    # 47 tests
+python3 canary.py plant    ~/Documents    # add decoy (canary) files
+python3 test_canary.py                    # 61 tests
 ```
 
 Standard library only. No dependencies, no install.
 
 Useful flags: `--all` (list every change), `--json`, `--update` (accept the
-changes and re-baseline), `--interval` (seconds, for `watch`).
+changes and re-baseline), `--interval` (seconds, for `watch`), `--on-alert`
+(a command `watch` runs when risk reaches HIGH or CRITICAL).
 
 Exit code is 2 on CRITICAL and 3 if the baseline was tampered with, so it can
 drive a cron job or a script.
@@ -85,6 +87,53 @@ modified = in both, but the hash moved
 
 **3. Interpret.** This is the actual work. Forty files changing could be a
 build, or it could be an attack.
+
+## Decoy files
+
+The six statistical signals below need damage to pile up before they can
+tell an attack from a busy afternoon. Twenty files have to be encrypted
+before "20 files now look encrypted" is worth saying.
+
+A decoy needs one. `plant` writes a few files that look worth stealing or
+encrypting, that nothing legitimate ever opens:
+
+```
+$ python3 canary.py plant ~/Documents
+  + planted !_Passwords_backup.txt
+  + planted Work/!_Bank_statements_2026.txt
+  + planted Taxes/!_Tax_return_scan_notes.txt
+
+  3 decoy file(s) armed and signed into the baseline.
+```
+
+- The `!_` prefix sorts before letters and digits, so a tool walking the
+  folder in name order reaches a decoy before your real files.
+- Decoys go in the top folder and the first subfolders, so ransomware that
+  starts deeper in the tree still meets one.
+- The list of decoys lives inside the signed baseline. Malware can't quietly
+  remove a decoy from the list before touching it; the edit breaks the
+  signature.
+- `plant` on an existing baseline adds **only** the decoys. Re-scanning the
+  whole folder there would silently accept whatever else changed since.
+
+Scoring: a deleted or edited decoy is worth 50 points on its own (HIGH: it
+might be you cleaning up). A decoy whose contents now look encrypted adds 25
+more and is CRITICAL with no other evidence.
+
+### Getting told
+
+`watch --on-alert` runs a command when the risk reaches HIGH or CRITICAL,
+with the verdict in environment variables:
+
+```bash
+python3 canary.py watch ~/Documents --on-alert \
+  "osascript -e 'display notification \"Canary alert\" with title \"Canary\"'"
+```
+
+It fires once per escalation, not every interval (a notification every 60
+seconds for the same event gets muted), and it runs without a shell, so a
+file name an attacker controls can never become shell syntax. Details travel
+as `CANARY_LABEL`, `CANARY_SCORE`, `CANARY_REASONS`, and `CANARY_TARGET`.
 
 ## Protecting the baseline
 
@@ -158,6 +207,7 @@ a score.
 | Ransom note dropped | 20 | `HOW_TO_DECRYPT.txt` and variants |
 | Mass delete + mass create | 25 | Encrypt-and-replace pattern |
 | New files are high-entropy | 30 | The replacements look encrypted |
+| A decoy file was touched | 50 (+25 if it now looks encrypted) | Nothing legitimate opens these |
 
 **70+ = CRITICAL, 40–69 = HIGH, 20–39 = SUSPICIOUS, below = NORMAL.**
 
@@ -180,7 +230,7 @@ and only a test comparing the two cases against each other exposed it.
 
 ## Testing
 
-47 tests: `python3 test_canary.py`
+61 tests: `python3 test_canary.py`
 
 The **negative** tests are the ones that matter. A file integrity monitor that
 cries wolf gets uninstalled on day two:
@@ -194,6 +244,11 @@ cries wolf gets uninstalled on day two:
 The tamper tests attack Canary itself: rewrite a hash inside a signed baseline
 (caught, exit 3), and append `*.txt` to `.canaryignore` before encrypting every
 `.txt` file (still caught, because the frozen patterns are used).
+
+The decoy tests check both directions: one encrypted decoy is CRITICAL on
+its own, editing a real file next to a decoy stays NORMAL, re-planting
+doesn't absorb unrelated changes, and editing the signed decoy list is
+caught as tampering.
 
 And the positive ones run against real files on disk, not just mock data — 25
 documents created, 20 overwritten with random bytes, verified detected.

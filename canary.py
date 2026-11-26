@@ -5,6 +5,7 @@ canary.py - file integrity monitor with ransomware detection.
     python3 canary.py baseline ~/Documents      take a fingerprint
     python3 canary.py check    ~/Documents      see what changed
     python3 canary.py watch    ~/Documents      check every 60s
+    python3 canary.py plant    ~/Documents      add decoy (canary) files
 
 File integrity monitoring is a required control under PCI-DSS 11.5 and CIS
 Control 3. Tripwire and OSSEC are the enterprise versions of this idea.
@@ -16,11 +17,14 @@ import hmac
 import json
 import os
 import secrets
+import shlex
+import subprocess
 import sys
 import time
 from datetime import datetime
 
-from scanner import scan_directory, load_ignore_patterns
+from scanner import (scan_directory, load_ignore_patterns, hash_file,
+                     sample_entropy)
 from detect import compare, analyze_ransomware, risk_label, summarize
 
 EXIT_CRITICAL = 2
@@ -86,7 +90,7 @@ def sign(payload):
     return hmac.new(signing_key(), blob, hashlib.sha256).hexdigest()
 
 
-def save_snapshot(target, files, stats, ignore_patterns=None):
+def save_snapshot(target, files, stats, ignore_patterns=None, decoys=None):
     path = snapshot_path(target)
     payload = {
         "target": os.path.abspath(target),
@@ -96,6 +100,9 @@ def save_snapshot(target, files, stats, ignore_patterns=None):
         # Frozen at baseline time and covered by the signature, so editing
         # .canaryignore later can't hide anything until you re-baseline.
         "ignore_patterns": list(ignore_patterns or []),
+        # Decoy paths are signed too: an attacker who could edit this list
+        # could quietly retire a decoy before touching it.
+        "decoys": sorted(decoys or []),
         "files": files,
     }
     payload["signature"] = sign(payload)
@@ -149,9 +156,12 @@ def cmd_baseline(args):
                                   ignore_patterns=patterns)
     elapsed = time.time() - t0
 
-    path = save_snapshot(args.target, files, stats, patterns)
+    decoys = surviving_decoys(args.target, files)
+    path = save_snapshot(args.target, files, stats, patterns, decoys)
 
     print(f"\n  {stats['scanned']} files fingerprinted in {elapsed:.1f}s")
+    if decoys:
+        print(f"  {len(decoys)} decoy file(s) still armed")
     if stats.get("ignored"):
         print(f"  {stats['ignored']} ignored by .canaryignore")
     if stats["skipped_large"]:
@@ -181,8 +191,9 @@ def cmd_check(args):
     patterns = snap.get("ignore_patterns", [])
     files, stats = scan_directory(args.target, max_file_mb=args.max_size,
                                   ignore_patterns=patterns)
+    decoys = snap.get("decoys", [])
     changes = compare(snap["files"], files)
-    score, reasons = analyze_ransomware(changes)
+    score, reasons = analyze_ransomware(changes, decoys)
     label = risk_label(score)
     summary = summarize(changes)
 
@@ -190,6 +201,7 @@ def cmd_check(args):
         print(json.dumps({
             "baseline_taken": snap["taken_at"],
             "baseline_signed": status == "ok",
+            "decoys": len(decoys),
             "risk_score": score,
             "risk_label": label,
             "reasons": reasons,
@@ -198,7 +210,8 @@ def cmd_check(args):
                         for ch in changes],
         }, indent=2))
         if args.update:
-            save_snapshot(args.target, files, stats, load_ignore_patterns(args.target))
+            save_snapshot(args.target, files, stats, load_ignore_patterns(args.target),
+                      surviving_decoys(args.target, files, decoys))
         return EXIT_CRITICAL if score >= 70 else 0
 
     print()
@@ -208,6 +221,8 @@ def cmd_check(args):
     print(f"  Watching : {snap['target']}")
     print(f"  Baseline : {snap['taken_at']}  ({snap['file_count']} files)")
     print(f"  Now      : {stats['scanned']} files")
+    if decoys:
+        print(f"  Decoys   : {len(decoys)} armed")
     if status == "unsigned":
         print(c("  Note     : baseline predates signing; re-run 'baseline' to sign it", "33"))
     else:
@@ -261,7 +276,8 @@ def cmd_check(args):
     print()
 
     if args.update:
-        save_snapshot(args.target, files, stats, load_ignore_patterns(args.target))
+        save_snapshot(args.target, files, stats, load_ignore_patterns(args.target),
+                      surviving_decoys(args.target, files, decoys))
         print("  Baseline updated to current state.\n")
 
     return EXIT_CRITICAL if score >= 70 else 0
@@ -274,6 +290,7 @@ def cmd_watch(args):
         cmd_baseline(args)
 
     print(f"Watching {os.path.abspath(args.target)} every {args.interval}s. Ctrl+C to stop.\n")
+    alerted = -1
     try:
         while True:
             snap, status = load_snapshot(args.target)
@@ -283,7 +300,7 @@ def cmd_watch(args):
             files, stats = scan_directory(args.target, max_file_mb=args.max_size,
                                           ignore_patterns=snap.get("ignore_patterns", []))
             changes = compare(snap["files"], files)
-            score, reasons = analyze_ransomware(changes)
+            score, reasons = analyze_ransomware(changes, snap.get("decoys", []))
             stamp = datetime.now().strftime("%H:%M:%S")
 
             if not changes:
@@ -299,9 +316,134 @@ def cmd_watch(args):
                 if score >= 70:
                     print(c("           >>> POSSIBLE RANSOMWARE - disconnect now", "1;31"))
 
+            # Fire the hook once per escalation, not every interval: a hook
+            # that sends a notification every 60s for the same event gets muted.
+            level = ALERT_ORDER.index(risk_label(score))
+            if args.on_alert and level >= ALERT_ORDER.index("HIGH") and level > alerted:
+                run_alert_hook(args.on_alert, args.target, score, reasons)
+            alerted = level if changes else -1
+
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\nStopped.\n")
+    return 0
+
+
+ALERT_ORDER = ["NORMAL", "SUSPICIOUS", "HIGH", "CRITICAL"]
+
+
+def run_alert_hook(command, target, score, reasons):
+    """
+    Run the user's --on-alert command with the verdict in its environment.
+
+    No shell: the command is split with shlex, so a filename an attacker
+    controls can never be interpreted as shell syntax. The details travel in
+    environment variables, not in the command line.
+    """
+    env = dict(os.environ,
+               CANARY_TARGET=os.path.abspath(target),
+               CANARY_SCORE=str(score),
+               CANARY_LABEL=risk_label(score),
+               CANARY_REASONS="; ".join(reasons))
+    try:
+        subprocess.run(shlex.split(command), env=env, timeout=30, check=False)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        print(c(f"           alert hook failed: {e}", "33"), file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Decoy (canary) files
+#
+# The statistical signals need damage to pile up before they can tell an
+# attack from a busy afternoon. A decoy needs none: it is a file that looks
+# worth encrypting, sits where a walker reaches it first, and that nobody has
+# a reason to open. Touch it and the alarm goes off.
+# ---------------------------------------------------------------------------
+DECOY_NAMES = ["!_Passwords_backup.txt", "!_Bank_statements_2026.txt",
+               "!_Tax_return_scan_notes.txt"]
+
+DECOY_TEXT = """CANARY DECOY FILE - do not edit, move, or delete.
+
+This file was planted by Canary (github.com/arsheri07/canary). It holds no
+real data. It exists so that ransomware working through this folder touches
+it early, and any change to it raises an immediate alert.
+
+To remove it on purpose: delete it, then run 'canary.py baseline' again.
+"""
+
+
+def decoy_paths(target, count):
+    """
+    Where to put decoys: the top of the folder, then the first subfolders.
+
+    The '!_' prefix sorts before letters and digits, so a tool that walks the
+    folder in name order reaches a decoy before your real files.
+    """
+    dirs = [""]
+    for name in sorted(os.listdir(target)):
+        full = os.path.join(target, name)
+        if os.path.isdir(full) and not name.startswith("."):
+            dirs.append(name)
+    out = []
+    for i in range(count):
+        d = dirs[i % len(dirs)]
+        out.append(os.path.join(d, DECOY_NAMES[i % len(DECOY_NAMES)]))
+    return list(dict.fromkeys(out))  # small folders can repeat a slot
+
+
+def surviving_decoys(target, files, decoys=None):
+    """Decoys from the current baseline that still exist, so re-baselining keeps them armed."""
+    if decoys is None:
+        snap, status = load_snapshot(target)
+        decoys = snap.get("decoys", []) if snap and status == "ok" else []
+    return [d for d in decoys if d in files]
+
+
+def cmd_plant(args):
+    if not os.path.isdir(args.target):
+        print(f"error: not a directory: {args.target}", file=sys.stderr)
+        return 1
+    snap, status = load_snapshot(args.target)
+    if status == "tampered":
+        # Re-signing a tampered baseline would launder the attacker's edit.
+        tamper_warning(args.target)
+        return EXIT_TAMPERED
+
+    wanted = decoy_paths(args.target, args.count)
+    planted = []
+    for rel in wanted:
+        full = os.path.join(args.target, rel)
+        if os.path.exists(full):
+            continue
+        with open(full, "w") as f:
+            f.write(DECOY_TEXT)
+        planted.append(rel)
+
+    if snap is None:
+        # No baseline yet: take a full one that includes the decoys.
+        patterns = load_ignore_patterns(args.target)
+        files, stats = scan_directory(args.target, max_file_mb=args.max_size,
+                                      ignore_patterns=patterns)
+        decoys = [d for d in wanted if d in files]
+        save_snapshot(args.target, files, stats, patterns, decoys)
+    else:
+        # Baseline exists: add ONLY the new decoys to it. Re-scanning everything
+        # here would silently accept whatever else changed since the baseline.
+        files = snap["files"]
+        for rel in planted:
+            full = os.path.join(args.target, rel)
+            files[rel] = {"hash": hash_file(full), "size": os.path.getsize(full),
+                          "mtime": round(os.path.getmtime(full), 2),
+                          "entropy": round(sample_entropy(full), 3)}
+        decoys = sorted(set(snap.get("decoys", [])) | set(planted))
+        payload_stats = snap.get("stats", {})
+        save_snapshot(args.target, files, payload_stats,
+                      snap.get("ignore_patterns", []), decoys)
+
+    for rel in planted:
+        print(c(f"  + planted {rel}", "32"))
+    print(f"\n  {len(decoys)} decoy file(s) armed and signed into the baseline.")
+    print("  Any edit, rename, or delete of one raises an alert on the next check.\n")
     return 0
 
 
@@ -312,7 +454,8 @@ def main():
 
     for name, help_text in [("baseline", "fingerprint a directory"),
                             ("check", "compare against the baseline"),
-                            ("watch", "check repeatedly")]:
+                            ("watch", "check repeatedly"),
+                            ("plant", "add decoy (canary) files")]:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("target", help="directory to monitor")
         p.add_argument("--max-size", type=int, default=200,
@@ -324,9 +467,15 @@ def main():
                            help="accept the changes and re-baseline")
         if name == "watch":
             p.add_argument("--interval", type=int, default=60, help="seconds between checks")
+            p.add_argument("--on-alert", metavar="CMD",
+                           help="command to run when risk reaches HIGH or CRITICAL "
+                                "(gets CANARY_LABEL, CANARY_SCORE, CANARY_REASONS)")
+        if name == "plant":
+            p.add_argument("--count", type=int, default=3, help="how many decoys")
 
     args = ap.parse_args()
-    return {"baseline": cmd_baseline, "check": cmd_check, "watch": cmd_watch}[args.command](args)
+    return {"baseline": cmd_baseline, "check": cmd_check, "watch": cmd_watch,
+            "plant": cmd_plant}[args.command](args)
 
 
 if __name__ == "__main__":

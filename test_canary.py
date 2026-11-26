@@ -274,7 +274,86 @@ seen = {ch["path"] for ch in report["changes"]}
 check("editing .canaryignore after baseline cannot hide changes",
       {"f0.txt", ".canaryignore"} <= seen, seen)
 
-for d in (tmp, scan_dir, real, real2, store, watched):
+print("\nDECOY FILES")
+# Detector-level: one decoy is enough on its own, no volume needed
+dec = ["!_Passwords_backup.txt"]
+base = {"!_Passwords_backup.txt": entry("d", 4.3), "notes.txt": entry("n", 4.2)}
+gone = dict(base); gone.pop("!_Passwords_backup.txt")
+score, reasons = analyze_ransomware(compare(base, gone), dec)
+check("deleting one decoy scores HIGH by itself", risk_label(score) == "HIGH", f"{score} {reasons}")
+enc = dict(base); enc["!_Passwords_backup.txt"] = entry("e", 7.95)
+score, reasons = analyze_ransomware(compare(base, enc), dec)
+check("encrypting one decoy is CRITICAL by itself", risk_label(score) == "CRITICAL", f"{score} {reasons}")
+edit = dict(base); edit["notes.txt"] = entry("n2", 4.25)
+check("editing a real file next to a decoy stays NORMAL",
+      risk_label(analyze_ransomware(compare(base, edit), dec)[0]) == "NORMAL")
+check("no decoys planted: detector behaves as before",
+      analyze_ransomware(compare(base, gone))[0] == 0)
+
+# End to end through the CLI
+field = tempfile.mkdtemp()
+os.makedirs(os.path.join(field, "Work"))
+for i in range(4):
+    open(os.path.join(field, f"doc{i}.txt"), "w").write("plain notes " * 40)
+
+
+class PlantArgs:
+    def __init__(self, target, count=3):
+        self.target, self.count, self.max_size = target, count, 200
+
+
+with contextlib.redirect_stdout(io.StringIO()):
+    rc = canary.cmd_plant(PlantArgs(field))
+snap, status = canary.load_snapshot(field)
+check("plant with no baseline takes a signed one", rc == 0 and status == "ok", status)
+check("plant arms 3 decoys", len(snap["decoys"]) == 3, snap["decoys"])
+check("decoys spread into subfolders",
+      any(d.startswith("Work" + os.sep) for d in snap["decoys"]), snap["decoys"])
+check("decoys sort before real files",
+      sorted(os.listdir(field))[0].startswith("!_"), sorted(os.listdir(field)))
+
+# Planting into an existing baseline must not accept other pending changes
+open(os.path.join(field, "sneaky.txt"), "w").write("arrived after the baseline")
+with contextlib.redirect_stdout(io.StringIO()):
+    canary.cmd_plant(PlantArgs(field, count=4))
+snap, _ = canary.load_snapshot(field)
+check("re-planting does not absorb unrelated changes", "sneaky.txt" not in snap["files"])
+os.remove(os.path.join(field, "sneaky.txt"))
+
+victim = os.path.join(field, snap["decoys"][0])
+with open(victim, "wb") as f:
+    f.write(secrets.token_bytes(2000))
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rc = canary.cmd_check(Args(field, json=True))
+rep = json.loads(buf.getvalue())
+check("encrypting one decoy on disk -> CRITICAL, exit 2",
+      rep["risk_label"] == "CRITICAL" and rc == canary.EXIT_CRITICAL, rep["reasons"])
+
+# Removing a decoy from the signed list is tampering, not a quiet retirement
+path = canary.snapshot_path(field)
+raw = json.load(open(path))
+raw["decoys"] = []
+json.dump(raw, open(path, "w"))
+check("editing the decoy list breaks the signature",
+      canary.load_snapshot(field)[1] == "tampered")
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    rc = canary.cmd_plant(PlantArgs(field))
+check("plant refuses to re-sign a tampered baseline", rc == canary.EXIT_TAMPERED, rc)
+
+print("\nALERT HOOK")
+marker = os.path.join(field, "..", "alert-out-" + os.path.basename(field))
+canary.run_alert_hook(f'{sys.executable} -c "import os;open({marker!r},\'w\').write(os.environ[\'CANARY_LABEL\']+\' \'+os.environ[\'CANARY_SCORE\'])"',
+                      field, 75, ["decoy touched"])
+got = open(marker).read() if os.path.exists(marker) else ""
+check("alert hook runs with label and score in its environment", got == "CRITICAL 75", got)
+if os.path.exists(marker):
+    os.remove(marker)
+with contextlib.redirect_stderr(io.StringIO()):
+    canary.run_alert_hook("/nonexistent/notify-me", field, 90, [])
+check("a broken alert hook does not crash the monitor", True)
+
+for d in (tmp, scan_dir, real, real2, store, watched, field):
     shutil.rmtree(d, ignore_errors=True)
 
 print("\n" + "=" * 46)

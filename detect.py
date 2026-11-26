@@ -92,10 +92,16 @@ def compare(baseline, current):
 # ONE of these. What almost nothing legitimate does is produce SEVERAL AT ONCE.
 # So each check contributes to a score, and the score is what raises the alarm.
 # ---------------------------------------------------------------------------
-def analyze_ransomware(changes):
+DECOY_TOUCHED = 50      # nothing legitimate edits a file nobody uses
+DECOY_ENCRYPTED = 25    # extra when the decoy now looks encrypted
+
+
+def analyze_ransomware(changes, decoys=()):
     """
     Look at the whole set of changes and decide whether this looks like an
     encryption event.
+
+    `decoys` is the list of canary files planted with `canary.py plant`.
 
     Returns (score 0-100, list of human-readable reasons).
     """
@@ -187,6 +193,30 @@ def analyze_ransomware(changes):
             reasons.append(f"{len(high_entropy_new)} newly created files "
                            f"contain high-entropy data (replacement files "
                            f"look encrypted)")
+
+    # --- SIGNAL 7: a decoy (canary) file was touched ---
+    #
+    # Signals 1-6 are statistical: they need enough damage to stand out from
+    # normal work. A decoy needs none. It is a file planted where ransomware
+    # will find it early and no person or program has a reason to open, so a
+    # single edit, rename, or delete is the alarm. This is the same trick as a
+    # canary token or a honeypot account.
+    #
+    # Deleting a decoy alone scores HIGH (it could be a person tidying up).
+    # A decoy whose contents now look encrypted scores CRITICAL on its own.
+    decoy_set = set(decoys or ())
+    if decoy_set:
+        hit = [ch for ch in changes
+               if ch.path in decoy_set and ch.kind in ("modified", "deleted")]
+        if hit:
+            score += DECOY_TOUCHED
+            names = ", ".join(sorted(os.path.basename(ch.path) for ch in hit))
+            reasons.append(f"{len(hit)} decoy file(s) touched ({names}); "
+                           f"nothing legitimate opens these")
+            if any(ch.kind == "modified"
+                   and ch.new.get("entropy", 0) >= ENTROPY_ENCRYPTED for ch in hit):
+                score += DECOY_ENCRYPTED
+                reasons.append("a decoy's contents now look encrypted")
 
     return min(100, score), reasons
 
