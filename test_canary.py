@@ -330,6 +330,22 @@ rep = json.loads(buf.getvalue())
 check("encrypting one decoy on disk -> CRITICAL, exit 2",
       rep["risk_label"] == "CRITICAL" and rc == canary.EXIT_CRITICAL, rep["reasons"])
 
+# Same-size, in-place encryption of a freshly planted decoy (what ransomware
+# actually does). Small decoys used to measure under the "encrypted" entropy
+# threshold, so this only reached HIGH. Decoys are now padded to 4 KB.
+check("planted decoys are at least 4 KB", all(
+    os.path.getsize(os.path.join(field, d)) >= canary.DECOY_MIN_BYTES for d in snap["decoys"][1:]))
+victim2 = os.path.join(field, snap["decoys"][1])
+data = open(victim2, "rb").read()
+with open(victim2, "wb") as f:
+    f.write(bytes(x ^ y for x, y in zip(data, secrets.token_bytes(len(data)))))
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rc = canary.cmd_check(Args(field, json=True))
+rep = json.loads(buf.getvalue())
+check("encrypting a planted decoy in place (same size) -> CRITICAL",
+      rep["risk_label"] == "CRITICAL", rep["reasons"])
+
 # Removing a decoy from the signed list is tampering, not a quiet retirement
 path = canary.snapshot_path(field)
 raw = json.load(open(path))

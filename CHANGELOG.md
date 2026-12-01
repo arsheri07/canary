@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-01
+
+### Fixed
+- **Encrypted decoys now score CRITICAL.** Planted decoys were about 350 bytes, and entropy over so few bytes tops out near 7.4 bits/byte even for random data, under the 7.5 "encrypted" line. A decoy encrypted in place therefore stopped at HIGH (50). Decoys are now padded to 4 KB (`DECOY_MIN_BYTES`), where encrypted contents measure about 7.95. Re-run `plant` to replace small decoys from the 2026-11-26 release.
+
+### Added
+- `bench/benchmark.py`: seeded, self-contained benchmark (see README). 0 false alarms across 100 benign runs; with decoys, the first encrypted file raises CRITICAL; statistics alone need 10.
+- 2 tests (63 total).
+
+
 ## 2026-11-26
 
 ### Added

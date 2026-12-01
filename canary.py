@@ -371,6 +371,19 @@ it early, and any change to it raises an immediate alert.
 To remove it on purpose: delete it, then run 'canary.py baseline' again.
 """
 
+# Pad decoys to 4 KB. Entropy is measured over the file's bytes, and a file of a
+# few hundred bytes cannot score as "encrypted" even when it is: 350 random bytes
+# measure about 7.4 bits/byte, under the 7.5 threshold. At 4 KB, encrypted
+# contents measure about 7.95, so an encrypted decoy is reported as CRITICAL.
+DECOY_MIN_BYTES = 4096
+
+
+def decoy_body():
+    filler = "account,last_rotated,notes\n" + "".join(
+        f"service-{i:03d},2026-01-{(i % 28) + 1:02d},see vault\n" for i in range(400))
+    body = DECOY_TEXT + "\n" + filler
+    return body[:max(DECOY_MIN_BYTES, len(DECOY_TEXT))]
+
 
 def decoy_paths(target, count):
     """
@@ -416,7 +429,7 @@ def cmd_plant(args):
         if os.path.exists(full):
             continue
         with open(full, "w") as f:
-            f.write(DECOY_TEXT)
+            f.write(decoy_body())
         planted.append(rel)
 
     if snap is None:

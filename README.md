@@ -211,6 +211,32 @@ a score.
 
 **70+ = CRITICAL, 40–69 = HIGH, 20–39 = SUSPICIOUS, below = NORMAL.**
 
+## Benchmark
+
+`python3 bench/benchmark.py` builds a seeded folder of 300 ordinary files (text, CSV, code, JSON), baselines it, then replays workloads. "Alarm" = HIGH or CRITICAL.
+
+| Workload (20 runs each) | Alarms | Worst score |
+|---|---|---|
+| Edit a few files | 0 | 0 NORMAL |
+| Large refactor, 60–150 files | 0 | 30 SUSPICIOUS |
+| Install 200 dependency files | 0 | 0 NORMAL |
+| Save 5 zip archives | 0 | 0 NORMAL |
+| Delete 40, create 40 | 0 | 25 SUSPICIOUS |
+| **Total false alarms** | **0 / 100** | |
+
+In-place encryption of the first *k* files a folder walk reaches (no rename, no ransom note, the quietest attack):
+
+| k | Statistics only | With decoys planted |
+|---|---|---|
+| 1 | 0 NORMAL | **75 CRITICAL** |
+| 3 | 25 SUSPICIOUS | 100 CRITICAL |
+| 10 | 40 HIGH | 100 CRITICAL |
+| 50 | 70 CRITICAL | 100 CRITICAL |
+
+Statistics alone need 10 encrypted files before they alarm; decoys catch the first one. Baseline speed: about 3,800 files/s (3,000 files, 20 MB, hashed and entropy-sampled) on a laptop.
+
+Writing the benchmark found a real bug: decoys were too small to *measure* as encrypted (see CHANGELOG, 2026-12-01).
+
 ## A bug worth mentioning
 
 The first version scored *encrypt-and-rename* lower than *encrypt-in-place* —
